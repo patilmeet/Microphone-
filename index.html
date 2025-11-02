@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Real-Time Audio Relay (WebRTC + Firestore)</title>
+    <!-- Load Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Load Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, setDoc, updateDoc, onSnapshot, collection, query, where, getDoc, deleteDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        import { setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+        
+        // --- GLOBAL VARIABLES & CONSTANTS ---
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+        
+        let app, db, auth;
+        let userId = null;
+        let isFirebaseReady = false;
+
+        const ROOMS_COLLECTION = `artifacts/${appId}/public/data/audio_rooms`;
+        const STUN_SERVERS = {
+            iceServers: [
+                { urls: 'stun:stun.l.google.com:19302' },
+                { urls: 'stun:stun1.l.google.com:19302' },
+            ],
+        };
+
+        let peerConnection = null;
+        let localStream = null;
+        let roomCode = null;
+        let role = null; // 'broadcaster' or 'listener'
+        let unsubscribeRoom = null; // Firestore listener handler
+
+        // --- UTILITY FUNCTIONS ---
+        const logStatus = (message, type = 'info') => {
+            const logElement = document.getElementById('status-log');
+            const colorClass = type === 'error' ? 'text-red-500' : type === 'success' ? 'text-green-500' : 'text-gray-600';
+            logElement.innerHTML = `<p class="text-sm ${colorClass}">${new Date().toLocaleTimeString()} - ${message}</p>` + logElement.innerHTML;
+        };
+
+        const updateUI = (state, room) => {
+            document.getElementById('start-buttons').classList.add('hidden');
+            document.getElementById('connection-ui').classList.remove('hidden');
+            document.getElementById('role-display').textContent = role === 'broadcaster' ? 'Broadcaster (Child)' : 'Listener (Parent)';
+            document.getElementById('room-display').textContent = room;
+            
+            const connStatusEl = document.getElementById('connection-status');
+
+            if (state === 'connecting') {
+                connStatusEl.textContent = 'Connecting...';
+                connStatusEl.className = 'text-yellow-600 font-semibold';
+            } else if (state === 'connected') {
+                connStatusEl.textContent = 'Connected! Audio Streaming Active.';
+                connStatusEl.className = 'text-green-600 font-bold';
+            } else if (state === 'waiting') {
+                connStatusEl.textContent = role === 'broadcaster' ? 'Waiting for Listener to Join...' : 'Ready to Connect.';
+                connStatusEl.className = 'text-blue-600 font-semibold';
+            } else { // disconnected
+                connStatusEl.textContent = 'Disconnected.';
+                connStatusEl.className = 'text-red-600 font-semibold';
+            }
+        };
+
+        const generateRoomCode = () => {
+            // Generate a simple 6-digit numeric code
+            return Math.floor(100000 + Math.random() * 900000).toString();
+        };
+
+        // --- FIREBASE INITIALIZATION AND AUTHENTICATION ---
+        const initializeFirebase = async () => {
+            if (!firebaseConfig) {
+                logStatus("Firebase configuration missing. Cannot proceed with real-time features.", 'error');
+                return false;
+            }
+
+            try {
+                setLogLevel('debug');
+                app = initializeApp(firebaseConfig);
+                db = getFirestore(app);
+                auth = getAuth(app);
+
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+
+                // Wait for auth state to be confirmed
+                await new Promise(resolve => {
+                    const unsubscribe = onAuthStateChanged(auth, (user) => {
+                        if (user) {
+                            userId = user.uid;
+                            logStatus(`User authenticated with ID: ${userId}`, 'success');
+                            isFirebaseReady = true;
+                        } else {
+                            logStatus("Anonymous sign-in failed.", 'error');
+                        }
+                        unsubscribe(); // Stop listening after initial state
+                        resolve();
+                    });
+                });
+                
+                return isFirebaseReady;
+
+            } catch (error) {
+                logStatus(`Firebase initialization error: ${error.message}`, 'error');
+                return false;
+            }
+        };
+
+
+        // --- WEBRTC CORE LOGIC ---
+
+        const getMediaStream = async () => {
+            try {
+                // Request only audio
+                const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+                localStream = stream;
+                
+                // Add stream to a hidden local audio element for visual feedback (optional)
+                // document.getElementById('local-audio').srcObject = stream;
+                // logStatus("Local microphone access granted.", 'success');
+                return true;
+            } catch (error) {
+                logStatus(`Error getting local microphone stream: ${error.name} - ${error.message}. Please allow microphone access.`, 'error');
+                return false;
+            }
+        };
+
+        const createPeerConnection = (roomRef) => {
+            if (peerConnection) {
+                peerConnection.close();
+            }
+            peerConnection = new RTCPeerConnection(STUN_SERVERS);
+            
+            // 1. Handle ICE Candidates
+            peerConnection.onicecandidate = async (event) => {
+                if (event.candidate) {
+                    logStatus(`Found new ICE candidate. Role: ${role}.`);
+                    const field = role === 'broadcaster' ? 'broadcasterCandidates' : 'listenerCandidates';
+                    
+                    const roomSnapshot = await getDoc(roomRef);
+                    const roomData = roomSnapshot.data();
+                    
+                    // Safely update the candidates array
+                    const currentCandidates = roomData[field] || [];
+                    const updatedCandidates = [...currentCandidates, event.candidate.toJSON()];
+
+                    await updateDoc(roomRef, {
+                        [field]: updatedCandidates,
+                    });
+                }
+            };
+
+            // 2. Handle connection state changes
+            peerConnection.onconnectionstatechange = (event) => {
+                logStatus(`Connection state changed: ${peerConnection.connectionState}`);
+                if (peerConnection.connectionState === 'connected') {
+                    updateUI('connected', roomCode);
+                } else if (peerConnection.connectionState === 'disconnected' || peerConnection.connectionState === 'failed') {
+                    updateUI('disconnected', roomCode);
+                    logStatus("Connection dropped or failed. Check connectivity.", 'error');
+                    hangUp();
+                } else if (peerConnection.connectionState === 'connecting') {
+                    updateUI('connecting', roomCode);
+                }
+            };
+        };
+
+        const listenForRemoteCandidates = (roomRef) => {
+            const candidateField = role === 'broadcaster' ? 'listenerCandidates' : 'broadcasterCandidates';
+
+            onSnapshot(roomRef, (doc) => {
+                const data = doc.data();
+                if (data && data[candidateField] && Array.isArray(data[candidateField])) {
+                    // Process only new candidates
+                    const candidates = data[candidateField];
+                    candidates.forEach((candidate) => {
+                        try {
+                            const iceCandidate = new RTCIceCandidate(candidate);
+                            // Add candidate if it hasn't been added yet
+                            const hasCandidate = peerConnection.remoteDescription && peerConnection.remoteDescription.sdp.includes(candidate.candidate);
+                            if (peerConnection.remoteDescription && !hasCandidate) {
+                                peerConnection.addIceCandidate(iceCandidate);
+                                logStatus(`Added remote ICE candidate from ${candidateField}.`);
+                            }
+                        } catch (e) {
+                            logStatus(`Error adding remote ICE candidate: ${e.message}`, 'error');
+                        }
+                    });
+                    
+                    // Clear candidates after processing to prevent reprocessing and huge document size
+                    // This is an optimization for public signaling but might be tricky to implement perfectly.
+                    // For simplicity, we rely on the .addIceCandidate() to handle duplicates.
+                }
+            });
+        };
+
+        const hangUp = async () => {
+            if (peerConnection) {
+                peerConnection.close();
+                peerConnection = null;
+            }
+            if (localStream) {
+                localStream.getTracks().forEach(track => track.stop());
+                localStream = null;
+            }
+            if (unsubscribeRoom) {
+                unsubscribeRoom();
+                unsubscribeRoom = null;
+            }
+
+            // Cleanup room data if Broadcaster
+            if (role === 'broadcaster' && roomCode) {
+                 try {
+                    const roomRef = doc(db, ROOMS_COLLECTION, roomCode);
+                    await deleteDoc(roomRef);
+                    logStatus(`Room ${roomCode} successfully deleted from Firestore.`, 'success');
+                } catch (e) {
+                    logStatus(`Could not delete room data: ${e.message}`, 'error');
+                }
+            }
+            
+            // Reset UI
+            roomCode = null;
+            role = null;
+            document.getElementById('start-buttons').classList.remove('hidden');
+            document.getElementById('connection-ui').classList.add('hidden');
+            document.getElementById('room-input').value = '';
+            document.getElementById('status-log').innerHTML = '';
+            logStatus("Connection reset. Ready for new session.", 'info');
+        };
+
+        // --- BROADCASTER (CHILD) LOGIC ---
+        const startBroadcaster = async () => {
+            if (!(await getMediaStream())) return;
+            roomCode = generateRoomCode();
+            role = 'broadcaster';
+            logStatus(`Attempting to create room ${roomCode}...`);
+
+            const roomRef = doc(db, ROOMS_COLLECTION, roomCode);
+            updateUI('waiting', roomCode);
+
+            // Initialize room document
+            await setDoc(roomRef, { 
+                broadcasterId: userId,
+                createdAt: Date.now(),
+                offer: null,
+                answer: null,
+                broadcasterCandidates: [],
+                listenerCandidates: [],
+            });
+
+            createPeerConnection(roomRef);
+
+            // Add local track to PeerConnection
+            localStream.getTracks().forEach(track => {
+                peerConnection.addTrack(track, localStream);
+            });
+
+            // 1. Create Offer and save to Firestore
+            const offer = await peerConnection.createOffer();
+            await peerConnection.setLocalDescription(offer);
+
+            await updateDoc(roomRef, { offer: JSON.stringify(peerConnection.localDescription) });
+            logStatus("Offer created and saved. Waiting for Listener Answer...");
+            
+            // Listen for remote ICE candidates from the Listener
+            listenForRemoteCandidates(roomRef);
+            
+            // 2. Wait for Answer
+            unsubscribeRoom = onSnapshot(roomRef, async (docSnapshot) => {
+                const data = docSnapshot.data();
+                if (data && data.answer && peerConnection.signalingState !== 'stable') {
+                    logStatus("Received Answer from Listener. Setting remote description...");
+                    const answerDescription = JSON.parse(data.answer);
+                    const remoteDescription = new RTCSessionDescription(answerDescription);
+                    
+                    // Set remote description and finish connection setup
+                    await peerConnection.setRemoteDescription(remoteDescription);
+                    logStatus("Connection handshake complete.", 'success');
+                }
+            });
+        };
+
+        // --- LISTENER (PARENT) LOGIC ---
+        const startListener = async () => {
+            roomCode = document.getElementById('room-input').value.trim();
+            if (roomCode.length === 0) {
+                logStatus("Please enter a Room ID.", 'error');
+                return;
+            }
+            role = 'listener';
+            logStatus(`Attempting to join room ${roomCode}...`);
+
+            const roomRef = doc(db, ROOMS_COLLECTION, roomCode);
+            updateUI('connecting', roomCode);
+
+            const docSnapshot = await getDoc(roomRef);
+            if (!docSnapshot.exists()) {
+                logStatus(`Room ID ${roomCode} does not exist. Please check the code.`, 'error');
+                hangUp();
+                return;
+            }
+
+            createPeerConnection(roomRef);
+            
+            // 1. Handle remote stream when established
+            peerConnection.ontrack = (event) => {
+                logStatus("Received remote audio track!", 'success');
+                const remoteAudio = document.getElementById('remote-audio');
+                if (remoteAudio.srcObject !== event.streams[0]) {
+                    remoteAudio.srcObject = event.streams[0];
+                    remoteAudio.play().catch(e => logStatus(`Autoplay failed. The browser may require a user gesture to play audio. Error: ${e.message}`, 'error'));
+                }
+            };
+
+            // Listen for remote ICE candidates from the Broadcaster
+            listenForRemoteCandidates(roomRef);
+
+            // 2. Wait for Offer and generate Answer
+            unsubscribeRoom = onSnapshot(roomRef, async (docSnapshot) => {
+                const data = docSnapshot.data();
+
+                if (data && data.offer && peerConnection.remoteDescription === null) {
+                    logStatus("Received Offer. Generating Answer...");
+                    const offerDescription = JSON.parse(data.offer);
+                    const remoteDescription = new RTCSessionDescription(offerDescription);
+                    await peerConnection.setRemoteDescription(remoteDescription);
+                    
+                    // Create Answer
+                    const answer = await peerConnection.createAnswer();
+                    await peerConnection.setLocalDescription(answer);
+
+                    // Save Answer to Firestore
+                    await updateDoc(roomRef, { answer: JSON.stringify(peerConnection.localDescription) });
+                    logStatus("Answer sent. Connection establishing...");
+                }
+            });
+        };
+
+        // --- EVENT LISTENERS ---
+        window.onload = async () => {
+            await initializeFirebase();
+
+            document.getElementById('btn-broadcaster').addEventListener('click', async () => {
+                if (isFirebaseReady) await startBroadcaster();
+            });
+
+            document.getElementById('btn-listener').addEventListener('click', async () => {
+                if (isFirebaseReady) await startListener();
+            });
+
+            document.getElementById('btn-hangup').addEventListener('click', hangUp);
+
+            // Initial check for Firebase readiness state
+            if (!isFirebaseReady) {
+                 logStatus("Waiting for Firebase authentication...", 'info');
+                 // If the check fails, the buttons will remain disabled (handled by the HTML attribute)
+            }
+        };
+
+        // Export functions to global scope for HTML inline calls (though preferred via listeners)
+        window.hangUp = hangUp;
+    </script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap');
+        body { font-family: 'Inter', sans-serif; }
+    </style>
+</head>
+<body class="bg-gray-50 min-h-screen p-4 sm:p-8 flex items-center justify-center">
+
+    <div class="w-full max-w-lg bg-white shadow-xl rounded-xl p-6 sm:p-8 border border-gray-200">
+        
+        <h1 class="text-3xl font-bold text-center text-blue-800 mb-6">Secure Audio Relay</h1>
+        <p class="text-center text-gray-500 mb-8">Establish a secure, real-time microphone stream between two devices.</p>
+
+        <!-- Start Buttons (Role Selection) -->
+        <div id="start-buttons" class="space-y-4">
+            <h2 class="text-xl font-semibold text-gray-700 mb-4">Choose Your Role:</h2>
+
+            <div class="p-4 bg-blue-50 border border-blue-200 rounded-lg">
+                <p class="font-bold text-blue-800 mb-2">Listener (Parent's Device)</p>
+                <p class="text-sm text-blue-700 mb-3">You will listen to the stream. Enter the Room ID and click Connect.</p>
+                <input type="text" id="room-input" placeholder="Enter 6-digit Room ID" class="w-full p-2 border border-gray-300 rounded-md focus:ring-blue-500 focus:border-blue-500 mb-3">
+                <button id="btn-listener" class="w-full bg-indigo-600 hover:bg-indigo-700 text-white font-semibold py-2 rounded-lg transition duration-150 shadow-md hover:shadow-lg transform hover:-translate-y-0.5" disabled>
+                    Connect as Listener
+                </button>
+            </div>
+
+            <div class="p-4 bg-green-50 border border-green-200 rounded-lg">
+                <p class="font-bold text-green-800 mb-2">Broadcaster (Child's Device)</p>
+                <p class="text-sm text-green-700 mb-3">You will grant microphone access and start the stream.</p>
+                <button id="btn-broadcaster" class="w-full bg-teal-600 hover:bg-teal-700 text-white font-semibold py-2 rounded-lg transition duration-150 shadow-md hover:shadow-lg transform hover:-translate-y-0.5" disabled>
+                    Start Broadcasting
+                </button>
+            </div>
+        </div>
+
+        <!-- Connection UI -->
+        <div id="connection-ui" class="hidden space-y-4 text-center">
+            
+            <div class="p-4 bg-white border border-gray-300 rounded-lg shadow-inner">
+                <p class="text-sm text-gray-500">Your Role:</p>
+                <p id="role-display" class="text-xl font-bold text-gray-800 mb-3"></p>
+                
+                <p class="text-sm text-gray-500">Room ID (Share this code):</p>
+                <div class="bg-gray-100 p-3 rounded-md border border-dashed border-gray-400">
+                    <p id="room-display" class="text-2xl font-extrabold text-red-500 tracking-widest"></p>
+                </div>
+            </div>
+
+            <p class="text-lg font-bold">Status:</p>
+            <p id="connection-status" class="t
